@@ -370,7 +370,7 @@ class CleantalkAntispam extends Module
             return;
         }
         // A signed return or a server notification is not a new checkout. The order is checked on insert.
-        if ($this->isPaymentConfirmedRequest()) {
+        if ($this->isPaymentGatewayCallback() || $this->hasPaymentGatewayPayload()) {
             return;
         }
 
@@ -419,8 +419,8 @@ class CleantalkAntispam extends Module
             return;
         }
 
-        // The customer has already been charged: cancelling now would only drop the payment record.
-        if ($this->isPaymentConfirmedRequest()) {
+        // The payment module itself reports the payment as captured: cancelling now would only drop the payment record.
+        if ($this->isValidatingPaidOrder((int) $order->id_cart)) {
             $this->paidSpamOrder = [
                 'id_cart' => (int) $order->id_cart,
                 'message' => $this->buildPaidOrderMessage(
@@ -472,13 +472,33 @@ class CleantalkAntispam extends Module
     }
 
     /**
-     * Gateway notification or signed gateway return: the payment is already captured.
+     * Request parameters can be forged, so only the order state chosen by the payment module counts.
+     * Order::add() runs inside PaymentModule::validateOrder(), before that state is stored on the order;
+     * the state is read from the validateOrder() call that is inserting this cart's order.
      *
+     * @param int $idCart
      * @return bool
      */
-    private function isPaymentConfirmedRequest()
+    private function isValidatingPaidOrder($idCart)
     {
-        return $this->isPaymentGatewayCallback() || $this->hasPaymentGatewayPayload();
+        $validateFunctions = ['validateOrderWithCartRuleReservations', 'validateOrder'];
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT) as $frame) {
+            if (!isset($frame['object'], $frame['function'], $frame['args'][1])
+                || !($frame['object'] instanceof PaymentModule)
+                || !in_array($frame['function'], $validateFunctions, true)
+            ) {
+                continue;
+            }
+            if ((int) $frame['args'][0] !== (int) $idCart) {
+                return false;
+            }
+
+            $state = new OrderState((int) $frame['args'][1]);
+
+            return Validate::isLoadedObject($state) && (int) $state->paid === 1;
+        }
+
+        return false;
     }
 
     /**
@@ -617,7 +637,7 @@ class CleantalkAntispam extends Module
             return true;
         }
 
-        return $this->isPaymentConfirmedRequest();
+        return $this->isPaymentGatewayCallback() || $this->hasPaymentGatewayPayload();
     }
 
     /**
@@ -817,7 +837,7 @@ class CleantalkAntispam extends Module
      */
     private function buildPaidOrderMessage($comment, $paymentName)
     {
-        $default = $this->l('CleanTalk Anti-Spam flagged this order as spam. The payment gateway had already confirmed the payment, so the order was not cancelled.');
+        $default = $this->l('CleanTalk Anti-Spam flagged this order as spam. The payment module had already accepted the payment, so the order was not cancelled.');
         $comment = $this->sanitizeSpamComment($comment);
 
         $message = $default;
