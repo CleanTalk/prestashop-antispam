@@ -26,6 +26,30 @@ class CleantalkAntispam extends Module
         'ps_cashondelivery',
     ];
 
+    /**
+     * Payment module requests that never start a payment, so the pre-payment check must not run on them.
+     * Like the WordPress plugin skip list, a rule is matched only when every factor matches:
+     * the active payment module, its front controller, the AJAX call and the request values the
+     * module itself routes on. Matching is case-insensitive, as in the core dispatcher.
+     *
+     * Rule keys:
+     *  - module:     payment module technical name;
+     *  - controller: front controller name;
+     *  - ajax:       true when the request must be an AJAX call (core Controller::isAjax() rules);
+     *  - action:     AJAX action, compared the way core resolves displayAjax<Action>();
+     *  - params:     other request values that must match exactly.
+     */
+    private const PAYMENT_REQUEST_EXCLUSIONS = [
+        // Express checkout button availability check, sent when the cart or product page opens.
+        'paypal_shortcut_check_availability' => [
+            'module' => 'paypal',
+            'controller' => 'ScInit',
+            'ajax' => true,
+            'action' => 'CheckAvailability',
+            'params' => [],
+        ],
+    ];
+
     private $engine;
 
     /**
@@ -45,6 +69,13 @@ class CleantalkAntispam extends Module
      * @var bool
      */
     private $creatingBlockedOrder = false;
+
+    /**
+     * Spam verdict for an order whose payment the gateway has already confirmed.
+     * The order is kept and gets a private note once it is stored.
+     * @var array|null ['id_cart' => int, 'message' => string]
+     */
+    private $paidSpamOrder = null;
 
     public function __construct()
     {
@@ -67,12 +98,13 @@ class CleantalkAntispam extends Module
 
         $this->confirmUninstall = $this->l('Are you sure you want to uninstall?');
 
-        if ($this->id && !Configuration::get('CLEANTALKANTISPAM_ORDER_HOOKS_V2')) {
+        if ($this->id && !Configuration::get('CLEANTALKANTISPAM_ORDER_HOOKS_V3')) {
             $hooksReady = $this->registerHook('actionDispatcherBefore')
                 && $this->registerHook('actionObjectOrderAddBefore')
+                && $this->registerHook('actionObjectOrderAddAfter')
                 && $this->unregisterHook('actionValidateOrder');
             if ($hooksReady) {
-                Configuration::updateValue('CLEANTALKANTISPAM_ORDER_HOOKS_V2', 1);
+                Configuration::updateValue('CLEANTALKANTISPAM_ORDER_HOOKS_V3', 1);
                 Db::getInstance()->update('module', [
                     'version' => pSQL(self::PLUGIN_VERSION),
                 ], 'id_module = ' . (int) $this->id);
@@ -97,8 +129,9 @@ class CleantalkAntispam extends Module
             && $this->registerHook('actionFrontControllerInitAfter')
             && $this->registerHook('actionDispatcherBefore')
             && $this->registerHook('actionObjectOrderAddBefore')
+            && $this->registerHook('actionObjectOrderAddAfter')
             && $this->registerHook('actionNewsletterRegistrationBefore')
-            && Configuration::updateValue('CLEANTALKANTISPAM_ORDER_HOOKS_V2', 1)
+            && Configuration::updateValue('CLEANTALKANTISPAM_ORDER_HOOKS_V3', 1)
             && $this->registerHook('displayHeader');
     }
 
@@ -107,7 +140,10 @@ class CleantalkAntispam extends Module
         return parent::uninstall()
             && Configuration::deleteByName('CLEANTALKANTISPAM_ENABLE_BOTDETECTOR')
             && Configuration::deleteByName('CLEANTALKANTISPAM_API_KEY')
-            && Configuration::deleteByName('CLEANTALKANTISPAM_ORDER_HOOKS_V2');
+            && Configuration::deleteByName('CLEANTALKANTISPAM_ORDER_HOOKS_V2')
+            && Configuration::deleteByName('CLEANTALKANTISPAM_ORDER_HOOKS_V3')
+            && Configuration::deleteByName('CLEANTALKANTISPAM_WORK_URL')
+            && Configuration::deleteByName('CLEANTALKANTISPAM_WORK_URL_CHANGED');
     }
 
     public function hookDisplayHeader()
@@ -407,6 +443,19 @@ class CleantalkAntispam extends Module
             return;
         }
 
+        // The payment module itself reports the payment as captured: cancelling now would only drop the payment record.
+        if ($this->isValidatingPaidOrder((int) $order->id_cart)) {
+            $this->paidSpamOrder = [
+                'id_cart' => (int) $order->id_cart,
+                'message' => $this->buildPaidOrderMessage(
+                    $decision['comment'],
+                    (string) ($order->payment !== '' ? $order->payment : $order->module)
+                ),
+            ];
+
+            return;
+        }
+
         $cart = new Cart((int) $order->id_cart);
         $this->blockOrder(
             $customer,
@@ -415,6 +464,65 @@ class CleantalkAntispam extends Module
             (string) $order->module,
             (string) $order->payment
         );
+    }
+
+    /**
+     * Adds the spam note to an order kept because its payment was already confirmed.
+     * Split orders of the same cart get the note too.
+     */
+    public function hookActionObjectOrderAddAfter($params)
+    {
+        if ($this->paidSpamOrder === null || empty($params['object']) || !($params['object'] instanceof Order)) {
+            return;
+        }
+
+        $order = $params['object'];
+        if (!(int) $order->id || (int) $order->id_cart !== $this->paidSpamOrder['id_cart']) {
+            return;
+        }
+
+        try {
+            $this->addPrivateOrderMessage($order, $this->paidSpamOrder['message']);
+        } catch (Throwable $exception) {
+            PrestaShopLogger::addLog(
+                'CleanTalk order note failed: ' . $exception->getMessage(),
+                3,
+                null,
+                'Order',
+                (int) $order->id,
+                true
+            );
+        }
+    }
+
+    /**
+     * Request parameters can be forged, so only the order state chosen by the payment module counts.
+     * Order::add() runs inside PaymentModule::validateOrder(), before that state is stored on the order;
+     * the state is read from the validateOrder() call that is inserting this cart's order.
+     *
+     * @param int $idCart
+     * @return bool
+     */
+    private function isValidatingPaidOrder($idCart)
+    {
+        $validateFunctions = ['validateOrderWithCartRuleReservations', 'validateOrder'];
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT) as $frame) {
+            if (!isset($frame['object'], $frame['function'], $frame['args'][1])
+                || !($frame['object'] instanceof PaymentModule)
+                || !in_array($frame['function'], $validateFunctions, true)
+            ) {
+                continue;
+            }
+            if ((int) $frame['args'][0] !== (int) $idCart) {
+                return false;
+            }
+
+            $state = new OrderState((int) $frame['args'][1]);
+
+            return Validate::isLoadedObject($state) && (int) $state->paid === 1;
+        }
+
+        return false;
     }
 
     /**
@@ -434,8 +542,106 @@ class CleantalkAntispam extends Module
         if ($moduleName === '' || in_array($moduleName, self::ONSITE_PAYMENT_MODULES, true)) {
             return false;
         }
+        if (!$this->isActivePaymentModule($moduleName)) {
+            return false;
+        }
 
-        return $this->isActivePaymentModule($moduleName);
+        return $this->getPaymentRequestExclusion($moduleName) === null;
+    }
+
+    /**
+     * Only the pre-payment check is skipped. An order created later is still checked on insert.
+     *
+     * @param string $moduleName Active payment module that handles the request
+     * @return string|null Name of the matched exclusion, null when the request has to be checked
+     */
+    private function getPaymentRequestExclusion($moduleName)
+    {
+        // Dispatcher writes the controller it will load to $_GET before this hook; a POST value must not override it.
+        $controller = isset($_GET['controller']) && is_string($_GET['controller']) ? $_GET['controller'] : '';
+        if ($controller === '') {
+            return null;
+        }
+
+        foreach (self::PAYMENT_REQUEST_EXCLUSIONS as $name => $rule) {
+            if (strcasecmp($rule['module'], $moduleName) !== 0
+                || strcasecmp(str_replace('-', '', $rule['controller']), $controller) !== 0
+            ) {
+                continue;
+            }
+            if (!empty($rule['ajax']) && !$this->isAjaxControllerRequest()) {
+                continue;
+            }
+            if (isset($rule['action']) && !$this->isRequestAction($rule['action'])) {
+                continue;
+            }
+            if (!empty($rule['params']) && !$this->requestValuesMatch($rule['params'])) {
+                continue;
+            }
+
+            return (string) $name;
+        }
+
+        return null;
+    }
+
+    /**
+     * Same detection as core Controller::isAjax().
+     *
+     * @return bool
+     */
+    private function isAjaxControllerRequest()
+    {
+        if (Tools::getValue('ajax') || Tools::isSubmit('ajax')) {
+            return true;
+        }
+        $accept = isset($_SERVER['HTTP_ACCEPT']) && is_string($_SERVER['HTTP_ACCEPT']) ? $_SERVER['HTTP_ACCEPT'] : '';
+
+        return (bool) preg_match('#\bapplication/json\b#', $accept);
+    }
+
+    /**
+     * Core calls displayAjax<toCamelCase(action)>(); PHP method names are case-insensitive.
+     *
+     * @param string $expectedAction
+     * @return bool
+     */
+    private function isRequestAction($expectedAction)
+    {
+        $action = $this->getRequestString('action');
+        if ($action === '') {
+            return false;
+        }
+
+        return strcasecmp(Tools::toCamelCase($action, true), $expectedAction) === 0;
+    }
+
+    /**
+     * @param array $expectedValues Request key => expected string value
+     * @return bool
+     */
+    private function requestValuesMatch(array $expectedValues)
+    {
+        foreach ($expectedValues as $key => $expected) {
+            if ($this->getRequestString((string) $key) !== (string) $expected) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Request value as a string. Arrays and other non-scalar values count as missing.
+     *
+     * @param string $key
+     * @return string
+     */
+    private function getRequestString($key)
+    {
+        $value = Tools::getValue($key, '');
+
+        return is_scalar($value) ? (string) $value : '';
     }
 
     /**
@@ -730,12 +936,7 @@ class CleantalkAntispam extends Module
      */
     private function buildCancellationMessage($comment, $attemptedPayment)
     {
-        $comment = trim(strip_tags((string) $comment));
-        if (function_exists('mb_substr')) {
-            $comment = mb_substr($comment, 0, 800);
-        } else {
-            $comment = substr($comment, 0, 800);
-        }
+        $comment = $this->sanitizeSpamComment($comment);
 
         $message = $this->l('Cancelled by CleanTalk Anti-Spam.');
         if ($attemptedPayment !== '') {
@@ -749,6 +950,38 @@ class CleantalkAntispam extends Module
         }
 
         return $message;
+    }
+
+    /**
+     * @param string $comment
+     * @param string $paymentName
+     * @return string
+     */
+    private function buildPaidOrderMessage($comment, $paymentName)
+    {
+        $default = $this->l('CleanTalk Anti-Spam flagged this order as spam. The payment module had already accepted the payment, so the order was not cancelled.');
+        $comment = $this->sanitizeSpamComment($comment);
+
+        $message = $default;
+        if ($paymentName !== '') {
+            $message .= ' ' . sprintf($this->l('Payment: %s.'), $paymentName);
+        }
+        if ($comment !== '') {
+            $message .= ' ' . $comment;
+        }
+
+        return Validate::isCleanHtml($message) ? $message : $default;
+    }
+
+    /**
+     * @param string $comment
+     * @return string
+     */
+    private function sanitizeSpamComment($comment)
+    {
+        $comment = trim(strip_tags((string) $comment));
+
+        return function_exists('mb_substr') ? mb_substr($comment, 0, 800) : substr($comment, 0, 800);
     }
 
     /**
@@ -897,7 +1130,7 @@ class CleantalkAntispam extends Module
             $order->update();
         }
 
-        $this->addCancellationMessage($order, $message);
+        $this->addPrivateOrderMessage($order, $message);
     }
 
     /**
@@ -927,7 +1160,7 @@ class CleantalkAntispam extends Module
             $history->addWithemail(true);
         }
 
-        $this->addCancellationMessage($order, $message);
+        $this->addPrivateOrderMessage($order, $message);
     }
 
     /**
@@ -935,7 +1168,7 @@ class CleantalkAntispam extends Module
      * @param string $message
      * @return void
      */
-    private function addCancellationMessage(Order $order, $message)
+    private function addPrivateOrderMessage(Order $order, $message)
     {
         if ($message === '' || !Validate::isCleanHtml($message)) {
             return;
@@ -1053,11 +1286,64 @@ class CleantalkAntispam extends Module
 
         $ct                 = new Cleantalk();
         $ct->server_url     = 'https://moderate.cleantalk.org';
+        $this->restoreWorkServer($ct);
 
         $result = $is_check_register ? $ct->isAllowUser($ct_request) : $ct->isAllowMessage($ct_request);
         $result = json_decode(json_encode($result), true);
 
+        $this->saveWorkServer($ct, $result);
+
         return $result;
+    }
+
+    /**
+     * Reuse the moderate server found earlier, so every check does not resolve and ping all servers again.
+     *
+     * @param Cleantalk $ct
+     * @return void
+     */
+    private function restoreWorkServer(Cleantalk $ct)
+    {
+        $workUrl = (string) Configuration::getGlobalValue('CLEANTALKANTISPAM_WORK_URL');
+        if (!$this->isValidWorkUrl($workUrl)) {
+            return;
+        }
+
+        $ct->work_url = $workUrl;
+        $ct->server_changed = (int) Configuration::getGlobalValue('CLEANTALKANTISPAM_WORK_URL_CHANGED');
+    }
+
+    /**
+     * @param Cleantalk $ct
+     * @param mixed $result
+     * @return void
+     */
+    private function saveWorkServer(Cleantalk $ct, $result)
+    {
+        if (!is_array($result) || !isset($result['errno']) || (int) $result['errno'] !== 0) {
+            // Server unreachable: pick a new one on the next check.
+            if (Configuration::getGlobalValue('CLEANTALKANTISPAM_WORK_URL')) {
+                Configuration::deleteByName('CLEANTALKANTISPAM_WORK_URL');
+                Configuration::deleteByName('CLEANTALKANTISPAM_WORK_URL_CHANGED');
+            }
+
+            return;
+        }
+        if (!$ct->server_change || !$this->isValidWorkUrl((string) $ct->work_url)) {
+            return;
+        }
+
+        Configuration::updateGlobalValue('CLEANTALKANTISPAM_WORK_URL', $ct->work_url);
+        Configuration::updateGlobalValue('CLEANTALKANTISPAM_WORK_URL_CHANGED', time());
+    }
+
+    /**
+     * @param string $url
+     * @return bool
+     */
+    private function isValidWorkUrl($url)
+    {
+        return (bool) preg_match('#^https://[a-z0-9.-]+\.cleantalk\.org$#i', $url);
     }
 
     private function checkRegistrationSpam()
