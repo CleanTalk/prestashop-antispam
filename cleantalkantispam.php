@@ -26,6 +26,30 @@ class CleantalkAntispam extends Module
         'ps_cashondelivery',
     ];
 
+    /**
+     * Payment module requests that never start a payment, so the pre-payment check must not run on them.
+     * Like the WordPress plugin skip list, a rule is matched only when every factor matches:
+     * the active payment module, its front controller, the AJAX call and the request values the
+     * module itself routes on. Matching is case-insensitive, as in the core dispatcher.
+     *
+     * Rule keys:
+     *  - module:     payment module technical name;
+     *  - controller: front controller name;
+     *  - ajax:       true when the request must be an AJAX call (core Controller::isAjax() rules);
+     *  - action:     AJAX action, compared the way core resolves displayAjax<Action>();
+     *  - params:     other request values that must match exactly.
+     */
+    private const PAYMENT_REQUEST_EXCLUSIONS = [
+        // Express checkout button availability check, sent when the cart or product page opens.
+        'paypal_shortcut_check_availability' => [
+            'module' => 'paypal',
+            'controller' => 'ScInit',
+            'ajax' => true,
+            'action' => 'CheckAvailability',
+            'params' => [],
+        ],
+    ];
+
     private $engine;
 
     /**
@@ -518,8 +542,106 @@ class CleantalkAntispam extends Module
         if ($moduleName === '' || in_array($moduleName, self::ONSITE_PAYMENT_MODULES, true)) {
             return false;
         }
+        if (!$this->isActivePaymentModule($moduleName)) {
+            return false;
+        }
 
-        return $this->isActivePaymentModule($moduleName);
+        return $this->getPaymentRequestExclusion($moduleName) === null;
+    }
+
+    /**
+     * Only the pre-payment check is skipped. An order created later is still checked on insert.
+     *
+     * @param string $moduleName Active payment module that handles the request
+     * @return string|null Name of the matched exclusion, null when the request has to be checked
+     */
+    private function getPaymentRequestExclusion($moduleName)
+    {
+        // Dispatcher writes the controller it will load to $_GET before this hook; a POST value must not override it.
+        $controller = isset($_GET['controller']) && is_string($_GET['controller']) ? $_GET['controller'] : '';
+        if ($controller === '') {
+            return null;
+        }
+
+        foreach (self::PAYMENT_REQUEST_EXCLUSIONS as $name => $rule) {
+            if (strcasecmp($rule['module'], $moduleName) !== 0
+                || strcasecmp(str_replace('-', '', $rule['controller']), $controller) !== 0
+            ) {
+                continue;
+            }
+            if (!empty($rule['ajax']) && !$this->isAjaxControllerRequest()) {
+                continue;
+            }
+            if (isset($rule['action']) && !$this->isRequestAction($rule['action'])) {
+                continue;
+            }
+            if (!empty($rule['params']) && !$this->requestValuesMatch($rule['params'])) {
+                continue;
+            }
+
+            return (string) $name;
+        }
+
+        return null;
+    }
+
+    /**
+     * Same detection as core Controller::isAjax().
+     *
+     * @return bool
+     */
+    private function isAjaxControllerRequest()
+    {
+        if (Tools::getValue('ajax') || Tools::isSubmit('ajax')) {
+            return true;
+        }
+        $accept = isset($_SERVER['HTTP_ACCEPT']) && is_string($_SERVER['HTTP_ACCEPT']) ? $_SERVER['HTTP_ACCEPT'] : '';
+
+        return (bool) preg_match('#\bapplication/json\b#', $accept);
+    }
+
+    /**
+     * Core calls displayAjax<toCamelCase(action)>(); PHP method names are case-insensitive.
+     *
+     * @param string $expectedAction
+     * @return bool
+     */
+    private function isRequestAction($expectedAction)
+    {
+        $action = $this->getRequestString('action');
+        if ($action === '') {
+            return false;
+        }
+
+        return strcasecmp(Tools::toCamelCase($action, true), $expectedAction) === 0;
+    }
+
+    /**
+     * @param array $expectedValues Request key => expected string value
+     * @return bool
+     */
+    private function requestValuesMatch(array $expectedValues)
+    {
+        foreach ($expectedValues as $key => $expected) {
+            if ($this->getRequestString((string) $key) !== (string) $expected) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Request value as a string. Arrays and other non-scalar values count as missing.
+     *
+     * @param string $key
+     * @return string
+     */
+    private function getRequestString($key)
+    {
+        $value = Tools::getValue($key, '');
+
+        return is_scalar($value) ? (string) $value : '';
     }
 
     /**
